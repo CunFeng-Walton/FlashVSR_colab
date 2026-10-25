@@ -559,6 +559,7 @@ class FlashVSRTinyPipeline(BasePipeline):
                 self.dit.LQ_proj_in.clear_cache()
 
             self.TCDecoder.clean_mem()
+
             if force_offload:
                 self.offload_model()
 

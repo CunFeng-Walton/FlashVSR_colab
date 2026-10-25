@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [Unreleased]
+
+### Fixed
+
+- Prevent long-running FFmpeg writers from blocking on an unread stderr pipe. Encoder failures now propagate instead of being treated as successful writes.
+- Return nonzero status for failed or interrupted CLI conversions. Do not publish partial output or print a success summary after an inference failure.
+- Select FP16 on T4 using native GPU capability, not emulated BF16 support.
+- Scale spatial tiles to their portion of the requested output resolution instead of expanding every tile to full-frame dimensions.
+- Respect display rotation when FFmpeg decodes a video without TorchCodec, keeping frame geometry and Resume dimensions consistent.
+- Validate checkpoint source/settings, chunk checksums, frame boundaries, dimensions and FPS before resuming. Seek past verified frames, use relative chunk filenames, and recompute damaged checkpoints.
+- Validate complete frame counts before final publication. Keep checkpoints when conversion or assembly fails.
+- Preserve video tails when audio is shorter, remove silent video-only fallback on audio errors, and trim source audio for selected frame ranges.
+
+### Documentation
+
+- Document persistent Drive checkpoints, exact rerun requirements, old-manifest rejection, interruption limits and audio behavior.
+- Update T4 notebook cells to enable Resume, use native precision and spatial tiles, and raise on subprocess failure.
+
 ## [1.3.1] - 2026-10-13
 
 ### 🐛 Bug Fixes & Compatibility

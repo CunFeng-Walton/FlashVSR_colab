@@ -48,29 +48,62 @@ def assemble_chunks(
     source_video: Optional[str],
     destination: Union[str, Path],
     fps: float,
-    keep_audio: bool = True
+    keep_audio: bool = True,
+    audio_start_seconds: float = 0.0,
+    audio_duration_seconds: Optional[float] = None,
+    expected_frames: Optional[int] = None,
 ) -> bool:
     """
-    Concatenate chunk MP4 files losslessly using FFmpeg concat demuxer (<1s).
-    Optionally muxes audio from source_video if keep_audio is True.
+    Concatenate chunk MP4 files without re-encoding video.
+    Optionally muxes and trims audio from source_video if keep_audio is True.
+
+    Parameters:
+        chunk_paths: List of file paths to video chunks.
+        source_video: Optional path to audio source video/audio file.
+        destination: Path to final assembled video file.
+        fps: Target frames per second.
+        keep_audio: Whether to preserve audio from source_video if present.
+        audio_start_seconds: Offset in seconds from which to start audio (for --start_frame).
+        audio_duration_seconds: Duration of audio in seconds to mux (for --start_frame/--end_frame).
     """
     if not chunk_paths:
         return False
+
+    media = MediaTools()
+    ffmpeg_bin = media.ffmpeg
+
+    # 1. Verify all chunk files exist and are valid videos before assembly
+    for cp in chunk_paths:
+        cp_path = Path(cp)
+        if not cp_path.is_file() or cp_path.stat().st_size == 0:
+            raise MediaError(f"Assembly chunk is missing or empty: {cp}")
+        if not media.verify_video(cp_path):
+            raise MediaError(f"Assembly chunk is not a valid video file: {cp}")
+
+    # 2. Audio source validation
+    has_audio = False
+    source_audio_path = None
+    if keep_audio and source_video:
+        src_p = Path(source_video)
+        if not src_p.is_file():
+            raise MediaError(f"Audio source file not found: {source_video}")
+        try:
+            probe_data = media.probe(src_p)
+        except Exception as e:
+            raise MediaError(f"Failed to probe audio source '{source_video}': {e}") from e
+
+        audio_streams = [s for s in probe_data.get("streams", []) if s.get("codec_type") == "audio"]
+        if audio_streams:
+            has_audio = True
+            source_audio_path = str(src_p.resolve())
+        else:
+            # Legitimate source video without audio + keep_audio -> yield video only
+            has_audio = False
 
     dest_path = Path(destination).resolve()
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     temp_dest = dest_path.parent / f".{dest_path.name}.assembling.mp4"
     concat_list = dest_path.parent / f".{dest_path.name}.concat_list.txt"
-
-    media = MediaTools()
-    ffmpeg_bin = media.ffmpeg
-
-    has_audio = False
-    if keep_audio and source_video and os.path.exists(source_video):
-        try:
-            has_audio = media.has_audio(source_video)
-        except Exception:
-            has_audio = False
 
     try:
         with open(concat_list, "w", encoding="utf-8") as f:
@@ -82,17 +115,40 @@ def assemble_chunks(
             ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
             "-f", "concat", "-safe", "0", "-i", str(concat_list),
         ]
-        if has_audio and source_video:
-            cmd += ["-i", str(Path(source_video).resolve())]
+
+        if has_audio and source_audio_path:
+            # Audio input trimming and duration bounding
+            if audio_start_seconds > 0:
+                cmd += ["-ss", str(audio_start_seconds)]
+
+            dur_cap = audio_duration_seconds
+            if dur_cap is None:
+                # Sum chunk durations to cap audio input so audio does not exceed video
+                total_dur = 0.0
+                for cp in chunk_paths:
+                    try:
+                        cp_info = media.probe(cp)
+                        dur_val = cp_info.get("format", {}).get("duration")
+                        if dur_val is not None:
+                            total_dur += float(dur_val)
+                    except Exception:
+                        pass
+                if total_dur > 0:
+                    dur_cap = total_dur
+
+            if dur_cap is not None and dur_cap > 0:
+                cmd += ["-t", str(dur_cap)]
+
+            cmd += ["-i", source_audio_path]
 
         cmd += ["-c:v", "copy"]
 
-        if has_audio and source_video:
+        if has_audio and source_audio_path:
             cmd += [
-                "-c:a", "aac", "-b:a", "192k",
+                "-c:a", "aac",
+                "-b:a", "192k",
                 "-map", "0:v:0",
                 "-map", "1:a:0",
-                "-shortest"
             ]
         else:
             cmd += ["-an"]
@@ -103,24 +159,20 @@ def assemble_chunks(
         cmd.append(str(temp_dest))
 
         res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0 or not temp_dest.is_file() or temp_dest.stat().st_size == 0:
-            # Fallback to video-only concat if audio mux failed
-            cmd_fallback = [
-                ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
-                "-f", "concat", "-safe", "0", "-i", str(concat_list),
-                "-c:v", "copy", "-an",
-            ]
-            if dest_path.suffix.lower() in (".mp4", ".mov"):
-                cmd_fallback += ["-movflags", "+faststart"]
-            cmd_fallback.append(str(temp_dest))
+        if res.returncode != 0:
+            err_msg = res.stderr.strip()
+            raise MediaError(f"FFmpeg chunk assembly failed (code {res.returncode}): {err_msg}")
 
-            res_fb = subprocess.run(cmd_fallback, capture_output=True, text=True)
-            if res_fb.returncode != 0 or not temp_dest.is_file() or temp_dest.stat().st_size == 0:
-                raise MediaError(f"FFmpeg chunk assembly failed: {res_fb.stderr.strip() or res.stderr.strip()}")
+        if not temp_dest.is_file() or temp_dest.stat().st_size == 0:
+            raise MediaError(f"FFmpeg chunk assembly produced missing or empty output: {temp_dest}")
+
+        media.validate_video(temp_dest, expected_frames=expected_frames, fps=fps)
+
+        if has_audio and not media.has_audio(temp_dest):
+            raise MediaError(f"Assembled file is missing expected audio track: {temp_dest}")
 
         os.replace(temp_dest, dest_path)
         return True
-
     finally:
         if concat_list.is_file():
             concat_list.unlink(missing_ok=True)

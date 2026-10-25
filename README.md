@@ -289,6 +289,63 @@ python cli_main.py --input video.mp4 --output upscaled.mp4 \
     --models_dir /path/to/your/models
 ```
 
+### Resume 與 Colab T4 長影片
+
+長影片請從第一次執行就加上 `--resume`。只設定 `--frame_chunk_size` 不會保存可跨程序續跑的檢查點。`--resume` 未指定 chunk 大小時會使用 33 幀，避免一次載入整部影片。
+
+T4 使用以下設定。輸入、輸出和隱藏的 checkpoint 資料夾都放在 Google Drive，不要只存在 `/content`。
+
+```bash
+python3 cli_main.py \
+  --input "/content/drive/MyDrive/FlashVSR/input/video.mp4" \
+  --output "/content/drive/MyDrive/FlashVSR/output/video_1080p.mp4" \
+  --resolution 1080 --mode tiny-long \
+  --frame_chunk_size 33 --resume \
+  --memory_policy staged --precision auto --attention_mode auto \
+  --spatial_strategy adaptive_tiles --tile_size 256 \
+  --keep_audio --quality 8 \
+  --log_file "/content/drive/MyDrive/FlashVSR/output/video_1080p.jsonl"
+```
+
+T4 沒有原生 BF16；`auto` 依 GPU compute capability 選 FP16，不採用 PyTorch 的 BF16 模擬支援。不要在 T4 強制 `--precision bf16`。1080p 全畫面推論仍可能 OOM，不能以 `staged` 或 `tiny-long` 保證零 OOM。
+
+#### 中斷後如何續跑
+
+1. 原命令失敗時會回傳非零 exit code，並列出 checkpoint 路徑。Ctrl+C 或 SIGTERM 也不會把部分影片發布為完成品。
+2. 檢查輸出旁的隱藏資料夾。例如 `video_1080p.mp4` 對應 `.video_1080p.mp4_chunks/`，內含 `resume_manifest.json` 與 `chunk_000000.mp4` 等已完成片段。檔案管理器須開啟顯示隱藏檔案。
+3. 若 Colab VM 已回收，重新連線 GPU、掛載同一個 Drive、安裝相同版本程式，再執行完全相同的命令。Resume 不會自動申請新 VM，也不能繞過 Colab 的配額或 runtime 期限。
+4. 程式會核對來源內容 SHA-256、處理設定、每個 chunk 的 checksum、幀數、FPS 與尺寸，直接從第一個未完成的來源幀繼續。損壞或缺失的 chunk 及其後續片段會重算，不會把壞片段拼入結果。
+5. 只有整段預定幀數完成、編碼成功且合併檢查通過後，才產生最終輸出。成功後預設清除 checkpoint；加 `--keep_temp` 可保留，方便自行備份或重做合併。
+
+保留以下條件：
+
+- 使用固定的絕對輸出路徑和 `.mp4` 檔名，不要用日期或自動編號模板，否則下一次可能找到不同 checkpoint。
+- 來源內容、模型、解析度、frame range、chunk 大小、FPS 和品質等設定必須相同。不同設定會明確拒絕續跑，不會偷偷混用。要更改參數，請用新的輸出檔名重新開始。
+- 搬移資料時，須連同整個隱藏 checkpoint 資料夾一起搬。新版 manifest 使用相對 chunk 檔名，來源路徑可改變，但來源內容不能變。
+- 舊版 manifest 未記錄足夠的幀界線和來源資訊，不能安全直接沿用。程式會保留舊檢查點並拒絕使用，請換新輸出檔名重跑。
+- 已存在的最終輸出不會被覆寫。若保留了全部 chunk，想重新合併，先移走完成品，再以相同命令執行；不需重新載入模型推論。
+- 只有已寫完、驗證且登記進 manifest 的 chunk 可保留。中斷當下的未完成 chunk 會重算。`/content` 隨 VM 回收而消失；Drive 的檔案也應確認同步完成。
+- 不要讓兩個程序同時寫入同一個輸出與 checkpoint 資料夾。
+
+#### 音訊與完成檢查
+
+`--keep_audio` 保留來源的第一條音軌，重新編碼為 AAC 192 kb/s；不是所有音軌，也不是 bit-exact 複製。未加此參數且未指定 `--audio` 時，輸出沒有聲音。`--audio path` 可單獨指定音源，不必另加 `--keep_audio`；不存在、無音軌或無法讀取的指定音源會報錯。
+
+使用 `--start_frame`／`--end_frame` 時，來源音訊會按相同時間範圍裁切。音訊較短不會截掉視訊尾端；合併失敗不會自動改成無聲成品。原片本來沒有音軌時，`--keep_audio` 仍可正常產出無聲影片。`--fps` 會改變視訊播放速度，不會對音訊做 time-stretch；要保留原本同步關係，請省略 `--fps`。
+
+完成後可檢查 stream 與全片解碼：
+
+```bash
+ffprobe -v error -show_entries \
+  stream=codec_type,codec_name,width,height,avg_frame_rate,nb_frames,duration,sample_rate,channels \
+  -of json "/content/drive/MyDrive/FlashVSR/output/video_1080p.mp4"
+ffmpeg -v error -xerror \
+  -i "/content/drive/MyDrive/FlashVSR/output/video_1080p.mp4" \
+  -map 0:v:0 -map '0:a:0?' -f null -
+```
+
+視訊幀數應等於選取的來源幀數；未更改 FPS 時，時長應接近來源選取範圍。檢查有音軌不等於確認聲音內容或口型同步，仍應抽聽開頭、中段與結尾。
+
 ### CLI Arguments Reference
 
 All arguments map 1:1 with ComfyUI node inputs. Run `python cli_main.py --help` for full details.
@@ -340,8 +397,11 @@ All arguments map 1:1 with ComfyUI node inputs. Run `python cli_main.py --help` 
 | Argument | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--fps` | float | input FPS | Output video FPS |
-| `--codec` | string | `libx264` | Video codec: `libx264`, `libx265`, `h264_nvenc` |
-| `--crf` | int | `18` | Quality (0-51, lower = better) |
+| `--quality` | int | `8` | Encoding quality 0–10; higher is better |
+| `--keep_audio` | flag | `False` | Preserve the first source audio track as AAC |
+| `--audio` | path | none | Explicit audio source; enables audio muxing |
+| `--resume` | flag | `False` | Save and validate resumable chunk checkpoints |
+| `--keep_temp` | flag | `False` | Keep checkpoints after successful assembly |
 | `--start_frame` | int | `0` | Start frame index (0-indexed) |
 | `--end_frame` | int | `-1` | End frame index (-1 = all frames) |
 | `--models_dir` | string | `./models` | Custom models directory path |

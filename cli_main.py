@@ -19,7 +19,10 @@ import argparse
 import os
 import sys
 import gc
+import tempfile
 import torch
+import signal
+import subprocess
 import numpy as np
 # =============================================================================
 # CLI argument parsing - EXHAUSTIVE mapping from ComfyUI node INPUT_TYPES
@@ -384,6 +387,7 @@ class VideoReader:
         self.chunk_size = chunk_size
         self.decoder = None
         self.proc = None
+        self.stderr_file = None
         
         if not os.path.exists(video_path):
             raise FileNotFoundError(f"Input video not found: {video_path}")
@@ -410,6 +414,12 @@ class VideoReader:
                 raise RuntimeError(f"No video stream found in: {video_path}")
             self.width = int(v_stream.get("width", 0))
             self.height = int(v_stream.get("height", 0))
+            rotation = float(v_stream.get("tags", {}).get("rotate", 0))
+            for side_data in v_stream.get("side_data_list", []):
+                if "rotation" in side_data:
+                    rotation = float(side_data["rotation"])
+            if round(rotation) % 180 == 90:
+                self.width, self.height = self.height, self.width
             self.total_frames = int(v_stream.get("nb_frames") or 0)
             if self.total_frames == 0:
                 dur = float(v_stream.get("duration") or info.get("format", {}).get("duration", 0) or 0)
@@ -478,18 +488,23 @@ class VideoReader:
             if target_start > 0:
                 cmd += ["-ss", str(target_start / max(self.fps, 1.0))]
             cmd += [
-                "-i", self.video_path,
-                "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"
+                "-i", self.video_path, "-map", "0:v:0",
+                "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"
             ]
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.stderr_file = tempfile.TemporaryFile()
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self.stderr_file)
 
         bytes_needed = frames_to_read * self.frame_bytes
         raw_bytes = self.proc.stdout.read(bytes_needed)
         actual_frames = len(raw_bytes) // self.frame_bytes
         
-        if actual_frames <= 0:
+        if actual_frames != frames_to_read:
+            from src.media import MediaError
             self.release()
-            raise StopIteration
+            raise MediaError(
+                f"Input ended at frame {self.current_frame + actual_frames}; "
+                f"expected {self.end_frame}. Refusing to publish an incomplete video."
+            )
 
         np_arr = np.frombuffer(raw_bytes[:actual_frames * self.frame_bytes], dtype=np.uint8).reshape((actual_frames, self.height, self.width, 3)).copy()
         self.current_frame += actual_frames
@@ -498,15 +513,19 @@ class VideoReader:
     def release(self):
         self.decoder = None
         if self.proc:
+            proc, self.proc = self.proc, None
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.poll() is None:
+                proc.terminate()
             try:
-                if self.proc.stdout:
-                    self.proc.stdout.close()
-                if self.proc.stderr:
-                    self.proc.stderr.close()
-                self.proc.wait()
-            except Exception:
-                pass
-            self.proc = None
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if self.stderr_file is not None:
+            self.stderr_file.close()
+            self.stderr_file = None
 
     def get_info(self):
         return self.fps, self.total_frames
@@ -517,13 +536,15 @@ class VideoWriter:
     Incremental video writer powered by FFmpeg (HEVC NVENC / libx264).
     Zero OpenCV dependency.
     """
-    def __init__(self, output_path, fps, width, height, quality=8, audio_path=None, **kwargs):
+    def __init__(self, output_path, fps, width, height, quality=8, audio_path=None,
+                 audio_start_seconds=0.0, audio_duration_seconds=None, **kwargs):
         self.output_path = output_path
         self.width = width - (width % 2)
         self.height = height - (height % 2)
         self.fps = fps
         self.audio_path = audio_path
         self.proc = None
+        self.stderr_file = None
         
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         
@@ -538,6 +559,7 @@ class VideoWriter:
         
         cmd = [
             ffmpeg_bin,
+            "-hide_banner", "-loglevel", "error", "-nostats",
             "-y",
             "-f", "rawvideo",
             "-pix_fmt", "rgb24",
@@ -546,12 +568,14 @@ class VideoWriter:
             "-i", "-",
         ]
         has_audio = False
-        if self.audio_path and os.path.exists(self.audio_path):
-            try:
-                has_audio = media.has_audio(self.audio_path)
-            except Exception:
-                has_audio = False
+        if self.audio_path:
+            streams = media.probe(self.audio_path).get("streams", [])
+            has_audio = any(s.get("codec_type") == "audio" for s in streams)
             if has_audio:
+                if audio_start_seconds > 0:
+                    cmd += ["-ss", str(audio_start_seconds)]
+                if audio_duration_seconds is not None:
+                    cmd += ["-t", str(audio_duration_seconds)]
                 cmd += ["-i", self.audio_path]
         
         if use_hevc:
@@ -564,51 +588,75 @@ class VideoWriter:
         if suffix in {'.mp4', '.mov'}:
             cmd += ["-movflags", "+faststart"]
             
+        cmd += ["-map", "0:v:0"]
         if has_audio:
-            cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
-            
+            cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]
+        else:
+            cmd += ["-an"]
+
         cmd.append(self.output_path)
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.stderr_file = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=self.stderr_file)
+        except BaseException:
+            self.stderr_file.close()
+            raise
 
     def write(self, frames_tensor):
-        import torch
-        import numpy as np
-        
-        if self.proc and self.proc.stdin:
-            if isinstance(frames_tensor, torch.Tensor):
-                f_cpu = frames_tensor.detach().cpu()
-                if f_cpu.shape[1] in (1, 3, 4) and f_cpu.shape[-1] not in (1, 3, 4):
-                    f_cpu = f_cpu.permute(0, 2, 3, 1)
-                if f_cpu.is_floating_point():
-                    if f_cpu.min() < 0.0:
-                        f_cpu = (f_cpu + 1.0) * 127.5
-                    elif f_cpu.max() <= 1.0:
-                        f_cpu = f_cpu * 255.0
-                    f_bytes = f_cpu.clamp(0, 255).byte().numpy().tobytes()
-                else:
-                    f_bytes = f_cpu.numpy().tobytes()
-            else:
-                f_np = np.asarray(frames_tensor)
-                if f_np.dtype != np.uint8:
-                    if f_np.min() < 0.0:
-                        f_np = (f_np + 1.0) * 127.5
-                    elif f_np.max() <= 1.0:
-                        f_np = f_np * 255.0
-                    f_np = np.clip(f_np, 0, 255).astype(np.uint8)
-                f_bytes = f_np.tobytes()
-            self.proc.stdin.write(f_bytes)
+        from src.media import MediaError
+        if self.proc is None or self.proc.stdin is None:
+            raise MediaError("Cannot write to a closed video encoder.")
+        if isinstance(frames_tensor, torch.Tensor):
+            frames = frames_tensor.detach().cpu()
+            if frames.shape[1] in (1, 3, 4) and frames.shape[-1] not in (1, 3, 4):
+                frames = frames.permute(0, 2, 3, 1)
+        else:
+            frames = np.asarray(frames_tensor)
+        try:
+            for frame in frames:
+                if isinstance(frame, torch.Tensor):
+                    if frame.is_floating_point():
+                        if frame.min() < 0.0:
+                            frame = (frame + 1.0) * 127.5
+                        elif frame.max() <= 1.0:
+                            frame = frame * 255.0
+                        frame = frame.clamp(0, 255).byte()
+                    frame = frame.numpy()
+                elif frame.dtype != np.uint8:
+                    if frame.min() < 0.0:
+                        frame = (frame + 1.0) * 127.5
+                    elif frame.max() <= 1.0:
+                        frame = frame * 255.0
+                    frame = np.clip(frame, 0, 255).astype(np.uint8)
+                frame = np.ascontiguousarray(frame[:self.height, :self.width])
+                self.proc.stdin.write(frame.tobytes())
+        except (BrokenPipeError, OSError) as exc:
+            try:
+                self.release()
+            except MediaError as encoder_error:
+                raise encoder_error from exc
+            raise MediaError(f"Video encoder stopped accepting frames: {exc}") from exc
 
     def release(self):
-        if self.proc:
+        from src.media import MediaError
+        if self.proc is None:
+            return
+        proc, self.proc = self.proc, None
+        try:
             try:
-                if self.proc.stdin:
-                    self.proc.stdin.close()
-                self.proc.wait()
-                if self.proc.stderr:
-                    self.proc.stderr.close()
-            except Exception:
+                proc.stdin.close()
+            except BrokenPipeError:
                 pass
-            self.proc = None
+            returncode = proc.wait()
+            if returncode != 0:
+                self.stderr_file.seek(0, os.SEEK_END)
+                size = self.stderr_file.tell()
+                self.stderr_file.seek(max(0, size - 8192))
+                detail = self.stderr_file.read().decode("utf-8", errors="replace").strip()
+                raise MediaError(f"FFmpeg encoder exited with status {returncode}: {detail}")
+        finally:
+            self.stderr_file.close()
+            self.stderr_file = None
 def format_time(seconds):
     """
     Format seconds into HH:MM:SS or MM:SS
@@ -616,6 +664,56 @@ def format_time(seconds):
     m, s = divmod(int(seconds), 60)
     h, m = divmod(m, 60)
     return f"{h}:{m:02d}:{s:02d}"
+
+
+def _resume_checkpoint_state(args, reader, destination, output_fps, dimensions):
+    from src.media import MediaError, MediaTools
+    from src.processor import sha256_file
+    from src.resumable import get_resume_dir, load_resume_manifest, save_resume_manifest
+
+    chunks_dir = get_resume_dir(destination)
+    media = MediaTools()
+    excluded = {"input", "output", "audio", "resume", "keep_temp", "log_level",
+                "log_file", "enable_debug", "models_dir", "device"}
+    settings = {key: value for key, value in vars(args).items() if key not in excluded}
+    settings.update(input_sha256=sha256_file(args.input), input_fps=reader.fps,
+                    end_frame=reader.end_frame, output_fps=output_fps,
+                    dimensions=list(dimensions))
+    if args.audio:
+        settings["audio_sha256"] = sha256_file(args.audio)
+    manifest = load_resume_manifest(chunks_dir)
+    if manifest is None:
+        if (chunks_dir / "resume_manifest.json").exists():
+            raise MediaError(f"Unreadable resume manifest in {chunks_dir}. Preserve it and use a new output path.")
+        manifest = {"version": 2, "settings": settings, "chunks": [], "completed_frames": 0}
+        save_resume_manifest(chunks_dir, manifest)
+    elif manifest.get("version") != 2 or manifest.get("settings") != settings:
+        raise MediaError(
+            f"Resume source/settings differ, or checkpoint format is old: {chunks_dir}. "
+            "Use the original settings or a new output path; existing checkpoints were not modified."
+        )
+    completed = 0
+    valid = []
+    for index, record in enumerate(manifest["chunks"]):
+        expected = min(args.frame_chunk_size, reader.end_frame - reader.start_frame - completed)
+        path = chunks_dir / f"chunk_{index:06d}.mp4"
+        try:
+            if not isinstance(record, dict) or record.get("file") != path.name or record.get("frames") != expected:
+                raise MediaError("Checkpoint frame boundaries do not match.")
+            if expected <= 0 or sha256_file(str(path)) != record.get("sha256"):
+                raise MediaError("Checkpoint is missing or its checksum differs.")
+            media.validate_video(path, expected_frames=expected, fps=output_fps, dimensions=dimensions)
+        except (MediaError, OSError) as exc:
+            print(f"[RESUME] Recomputing from chunk {index}: {exc}", flush=True)
+            break
+        valid.append(record)
+        completed += expected
+    manifest["chunks"] = valid
+    manifest["completed_frames"] = completed
+    save_resume_manifest(chunks_dir, manifest)
+    reader.current_frame = reader.start_frame + completed
+    print(f"[RESUME] Verified {len(valid)} chunks, {completed} frames. Next source frame: {reader.current_frame}", flush=True)
+    return chunks_dir, manifest
 
 
 # =============================================================================
@@ -627,6 +725,13 @@ def main():
     from src.flashvsr_log import configure_logging, get_logger
     configure_logging(args.log_level, args.log_file)
     logger = get_logger("flashvsr")
+    if args.frame_chunk_size < 0 or args.start_frame < 0:
+        raise ValueError("Chunk size and start frame must be non-negative.")
+    if args.resume and args.frame_chunk_size == 0:
+        args.frame_chunk_size = 33
+        print("[RESUME] Using bounded chunks of 33 frames.")
+    if args.models_dir:
+        os.environ["FLASHVSR_MODELS_DIR"] = os.path.abspath(args.models_dir)
 
     # Safety check: ensure output file does not already exist
     if os.path.exists(args.output):
@@ -653,10 +758,7 @@ def main():
     
     # Now import FlashVSR modules directly
     import torch
-    from src.processor import (
-        init_pipeline, flashvsr, log,
-        VAE_MODEL_OPTIONS, VAE_MODEL_MAP
-    )
+    from src.processor import init_pipeline, flashvsr
     from src.models import wan_video_dit
     from src.te_speed import resolve_filename_prefix
 
@@ -686,14 +788,26 @@ def main():
     )
     input_fps, file_total_frames = reader.get_info()
     total_frames_to_process = reader.end_frame - reader.start_frame
-    
-    # Audio source resolution
-    if args.audio and os.path.exists(args.audio):
+    if total_frames_to_process <= 0:
+        reader.release()
+        raise ValueError("The selected frame range is empty.")
+
+    from src.media import MediaTools, MediaError
+    from src.processor import sha256_file
+    media = MediaTools()
+    if args.audio:
+        if not any(s.get("codec_type") == "audio" for s in media.probe(args.audio).get("streams", [])):
+            raise MediaError(f"Explicit audio source has no audio stream: {args.audio}")
         audio_source = args.audio
     elif args.keep_audio:
         audio_source = args.input
     else:
         audio_source = None
+    output_fps = args.fps if args.fps is not None else input_fps
+    if not np.isfinite(output_fps) or output_fps <= 0:
+        raise ValueError("Output FPS must be positive and finite.")
+    audio_start_seconds = args.start_frame / input_fps if not args.audio else 0.0
+    audio_duration_seconds = min(total_frames_to_process / input_fps, total_frames_to_process / output_fps)
 
     # Resolution resolution: compute target dimensions and effective model scale
     if args.resolution is not None and args.resolution > 0:
@@ -706,6 +820,9 @@ def main():
         w_est = reader.width * args.scale
         h_est = reader.height * args.scale
         resolved_out = resolve_filename_prefix(args.output, width=w_est, height=h_est)
+        target_w, target_h = w_est - w_est % 2, h_est - h_est % 2
+    if os.path.exists(resolved_out):
+        raise FileExistsError(f"Output already exists: {resolved_out}")
 
     # Resumable setup
     resumable_mode = bool(args.resume)
@@ -713,16 +830,11 @@ def main():
     manifest = None
     if resumable_mode:
         from src.resumable import (
-            get_resume_dir, load_resume_manifest, save_resume_manifest,
-            assemble_chunks, cleanup_chunks
+            save_resume_manifest, assemble_chunks, cleanup_chunks
         )
-        chunks_dir = get_resume_dir(resolved_out)
-        manifest = load_resume_manifest(chunks_dir)
-        if manifest is None:
-            manifest = {"input": args.input, "chunks": [], "completed_frames": 0}
-            save_resume_manifest(chunks_dir, manifest)
-        else:
-            print(f"[RESUME] Found existing manifest: {len(manifest.get('chunks', []))} chunks ({manifest.get('completed_frames', 0)} frames) completed.")
+        chunks_dir, manifest = _resume_checkpoint_state(
+            args, reader, resolved_out, output_fps, (target_w, target_h)
+        )
 
     if args.end_frame > 0 or args.start_frame > 0:
         print(f"Input: {args.input} ({input_fps:.2f} FPS)")
@@ -730,8 +842,6 @@ def main():
     else:
         print(f"Input: {args.input} ({input_fps:.2f} FPS, {total_frames_to_process} frames)")
         
-    # Use output FPS if specified, otherwise use input FPS
-    output_fps = args.fps if args.fps is not None else input_fps
     
     # ==========================================================================
     # Initialize pipeline
@@ -751,13 +861,15 @@ def main():
     
     # Determine dtype
     if args.precision == "auto":
-        if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        if device.startswith("cuda") and torch.cuda.get_device_capability(device) >= (8, 0):
             dtype = torch.bfloat16
             print("Auto-detected bf16 support.")
         else:
             dtype = torch.float16
             print("Defaulting to fp16.")
     elif args.precision == "bf16":
+        if device.startswith("cuda") and torch.cuda.get_device_capability(device) < (8, 0):
+            raise ValueError("This GPU lacks native bf16 support. Use --precision auto or fp16.")
         dtype = torch.bfloat16
     else:
         dtype = torch.float16
@@ -766,14 +878,15 @@ def main():
     if device.startswith("cuda"):
         torch.cuda.set_device(device)
     
-    # Initialize the pipeline
-    pipe = init_pipeline(
-        model=args.model,
-        mode=args.mode,
-        device=device,
-        dtype=dtype,
-        vae_model=args.vae_model
-    )
+    pipe = None
+    if reader.current_frame < reader.end_frame:
+        pipe = init_pipeline(
+            model=args.model,
+            mode=args.mode,
+            device=device,
+            dtype=dtype,
+            vae_model=args.vae_model
+        )
     
     # ==========================================================================
     # Process video with FlashVSR (Chunk by Chunk)
@@ -781,29 +894,26 @@ def main():
     print("\nProcessing video with FlashVSR...")
     
     writer = None
-    total_processed = 0
+    total_processed = manifest["completed_frames"] if manifest is not None else 0
     start_time_glob = 0
     temp_path = None
     processing_error = None
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt(f"Received signal {signum}; completed checkpoints are preserved.")
+    previous_sigterm = signal.signal(signal.SIGTERM, interrupt)
     try:
         import time
         start_time_glob = time.time()
         
-        for chunk_idx, frames in enumerate(reader):
-            # In resumable mode, check if chunk was already completed
-            if resumable_mode and chunks_dir is not None and manifest is not None:
-                chunk_file = str(chunks_dir / f"chunk_{chunk_idx:04d}.mp4")
-                if os.path.exists(chunk_file) and chunk_file in manifest.get("chunks", []):
-                    print(f"[RESUME] Skipping already completed chunk {chunk_idx} ({frames.shape[0]} frames)")
-                    total_processed += frames.shape[0]
-                    del frames
-                    continue
+        first_chunk = len(manifest["chunks"]) if manifest is not None else 0
+        completed_before_run = total_processed
+        for chunk_idx, frames in enumerate(reader, start=first_chunk):
 
             # Calculate progress metrics
             elapsed = time.time() - start_time_glob
             # Speed (fps) - avoid division by zero
-            if total_processed > 0 and elapsed > 0:
-                speed_fps = total_processed / elapsed
+            if total_processed > completed_before_run and elapsed > 0:
+                speed_fps = (total_processed - completed_before_run) / elapsed
                 remaining_frames = total_frames_to_process - total_processed
                 eta_seconds = remaining_frames / speed_fps
             else:
@@ -849,24 +959,34 @@ def main():
                 resolution=args.resolution,
             )
 
-            # In resumable mode: write chunk to dedicated checkpoint file
-            if resumable_mode and chunks_dir is not None and manifest is not None:
-                chunk_file = str(chunks_dir / f"chunk_{chunk_idx:04d}.mp4")
+            if output_frames.shape[0] != frames.shape[0]:
+                raise MediaError(f"Inference returned {output_frames.shape[0]} of {frames.shape[0]} frames.")
+            if resumable_mode:
+                chunk_name = f"chunk_{chunk_idx:06d}.mp4"
+                chunk_file = str(chunks_dir / chunk_name)
+                pending_chunk = chunk_file + ".tmp.mp4"
                 chunk_writer = VideoWriter(
-                    output_path=chunk_file,
+                    output_path=pending_chunk,
                     fps=output_fps,
                     width=output_frames.shape[2],
                     height=output_frames.shape[1],
                     quality=args.quality,
-                    audio_path=None
                 )
-                chunk_writer.write(output_frames)
-                chunk_writer.release()
-                if chunk_file not in manifest["chunks"]:
-                    manifest["chunks"].append(chunk_file)
-                manifest["completed_frames"] = total_processed + frames.shape[0]
-                save_resume_manifest(chunks_dir, manifest)
+                try:
+                    chunk_writer.write(output_frames)
+                finally:
+                    chunk_writer.release()
+                media.validate_video(pending_chunk, expected_frames=frames.shape[0],
+                                     fps=output_fps, dimensions=(target_w, target_h))
+                os.replace(pending_chunk, chunk_file)
+                manifest["chunks"].append({
+                    "file": chunk_name, "frames": frames.shape[0],
+                    "sha256": sha256_file(chunk_file),
+                })
                 total_processed += frames.shape[0]
+                manifest["completed_frames"] = total_processed
+                save_resume_manifest(chunks_dir, manifest)
+                print(f"[RESUME] Saved {chunk_name}: {total_processed}/{total_frames_to_process} frames", flush=True)
                 del frames, output_frames
                 gc.collect()
                 if torch.cuda.is_available():
@@ -886,7 +1006,9 @@ def main():
                     width=w,
                     height=h,
                     quality=args.quality,
-                    audio_path=audio_source
+                    audio_path=audio_source,
+                    audio_start_seconds=audio_start_seconds,
+                    audio_duration_seconds=audio_duration_seconds,
                 )
             # Write frames
             writer.write(output_frames)
@@ -898,45 +1020,47 @@ def main():
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 
-    except StopIteration:
-        pass
-    except Exception as e:
-        processing_error = e
-        print(f"\nError during processing: {e}")
-        import traceback
-        traceback.print_exc()
-    finally:
+        if total_processed != total_frames_to_process:
+            raise MediaError(f"Incomplete conversion: {total_processed}/{total_frames_to_process} frames.")
         if writer:
             writer.release()
-        if resumable_mode and chunks_dir is not None and manifest is not None:
-            if processing_error is None and manifest.get("chunks"):
-                print(f"\n[RESUME] Assembling {len(manifest['chunks'])} chunks losslessly with FFmpeg concat...")
-                assemble_chunks(
-                    manifest["chunks"],
-                    source_video=audio_source,
-                    destination=resolved_out,
-                    fps=output_fps,
-                    keep_audio=args.keep_audio
-                )
-                if not args.keep_temp:
-                    cleanup_chunks(chunks_dir)
-                print(f"[RESUME] Output video successfully assembled to: {resolved_out}")
+            writer = None
+        if resumable_mode:
+            print(f"\n[RESUME] Assembling {len(manifest['chunks'])} verified chunks...", flush=True)
+            assemble_chunks(
+                [str(chunks_dir / record["file"]) for record in manifest["chunks"]],
+                source_video=audio_source, destination=resolved_out, fps=output_fps,
+                keep_audio=audio_source is not None,
+                audio_start_seconds=audio_start_seconds,
+                audio_duration_seconds=audio_duration_seconds,
+                expected_frames=total_frames_to_process,
+            )
+            if not args.keep_temp:
+                cleanup_chunks(chunks_dir)
         else:
-            if processing_error is None and temp_path and os.path.exists(temp_path) and resolved_out:
-                os.replace(temp_path, resolved_out)
-            elif processing_error is not None and temp_path and os.path.exists(temp_path):
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
-        logger.info(f"Summary: processed {total_processed}/{total_frames_to_process} frames")
-    # ==========================================================================
-    # Cleanup
-    # ==========================================================================
-    del pipe
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+            media.validate_video(temp_path, expected_frames=total_frames_to_process,
+                                 fps=output_fps, dimensions=(target_w, target_h))
+            os.replace(temp_path, resolved_out)
+    except BaseException as exc:
+        processing_error = exc
+        logger.error(f"Conversion failed after {total_processed}/{total_frames_to_process} frames: {exc}")
+        if resumable_mode:
+            print(f"[RESUME] Checkpoints preserved in {chunks_dir}. Rerun the same command.", file=sys.stderr)
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        reader.release()
+        try:
+            if writer:
+                writer.release()
+        finally:
+            if processing_error is not None and temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+            logger.info(f"Summary: processed {total_processed}/{total_frames_to_process} frames")
+            del pipe
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     
     end_time_glob = time.time()
     total_duration = end_time_glob - start_time_glob

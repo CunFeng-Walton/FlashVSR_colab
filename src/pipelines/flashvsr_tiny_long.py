@@ -583,13 +583,14 @@ class FlashVSRTinyLongPipeline(BasePipeline):
                     
             if hasattr(self.dit, "LQ_proj_in"):
                 self.dit.LQ_proj_in.clear_cache()
-                
+
             self.TCDecoder.clean_mem()
+
             if force_offload:
                 self.offload_model()
-            
+
             frames = torch.cat(frames_total, dim=2)
-            
+
         return frames[0]
 
 

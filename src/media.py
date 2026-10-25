@@ -14,7 +14,7 @@ import tempfile
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union, Tuple
 
 try:
     import numpy as np
@@ -218,6 +218,99 @@ class MediaTools:
             return any(s.get("codec_type") == "video" for s in streams)
         except Exception:
             return False
+
+    def validate_video(
+        self,
+        path: Union[str, Path],
+        expected_frames: Optional[int] = None,
+        fps: Optional[float] = None,
+        dimensions: Optional[Tuple[int, int]] = None,
+        tolerance_fps: float = 0.5,
+    ) -> bool:
+        """
+        Validates video integrity, stream validity, and optional expectations
+        (frame count, fps, dimensions).
+        Raises MediaError on any failure or mismatch. Returns True if valid.
+        """
+        p = Path(path).resolve()
+        if not p.is_file():
+            raise MediaError(f"Video file does not exist: {p}")
+        if p.stat().st_size == 0:
+            raise MediaError(f"Video file is empty (0 bytes): {p}")
+
+        info = self.probe(p)
+        streams = info.get("streams", [])
+        vstreams = [s for s in streams if s.get("codec_type") == "video"]
+        if not vstreams:
+            raise MediaError(f"No video stream found in '{p}'")
+
+        vstream = vstreams[0]
+
+        # Dimension validation
+        if dimensions is not None:
+            exp_w, exp_h = dimensions
+            act_w = vstream.get("width")
+            act_h = vstream.get("height")
+            if act_w != exp_w or act_h != exp_h:
+                raise MediaError(
+                    f"Dimension mismatch for '{p}': expected {exp_w}x{exp_h}, got {act_w}x{act_h}"
+                )
+
+        # FPS validation
+        if fps is not None:
+            rate_str = vstream.get("avg_frame_rate") or vstream.get("r_frame_rate") or ""
+            act_fps = None
+            try:
+                if "/" in rate_str:
+                    num, den = rate_str.split("/", 1)
+                    if float(den) != 0:
+                        act_fps = float(num) / float(den)
+                elif rate_str:
+                    act_fps = float(rate_str)
+            except (ValueError, TypeError, ZeroDivisionError):
+                pass
+
+            if act_fps is None or abs(act_fps - fps) > tolerance_fps:
+                raise MediaError(
+                    f"FPS mismatch for '{p}': expected {fps:.2f}, got {act_fps if act_fps is not None else rate_str} (tolerance ±{tolerance_fps})"
+                )
+
+        # Frame count validation
+        if expected_frames is not None:
+            # Fast path: check header nb_frames
+            act_frames = None
+            raw_nb = vstream.get("nb_frames")
+            if raw_nb and raw_nb != "N/A":
+                try:
+                    act_frames = int(raw_nb)
+                except ValueError:
+                    pass
+
+            # Fallback: packet count via ffprobe
+            if act_frames is None:
+                ffprobe_bin = self.ffprobe or find_ffprobe()
+                cmd = [
+                    ffprobe_bin,
+                    "-v", "error",
+                    "-select_streams", "v:0",
+                    "-count_packets",
+                    "-show_entries", "stream=nb_read_packets",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    str(p),
+                ]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    try:
+                        act_frames = int(proc.stdout.strip())
+                    except ValueError:
+                        pass
+
+            if act_frames is None or act_frames != expected_frames:
+                raise MediaError(
+                    f"Frame count mismatch for '{p}': expected {expected_frames}, got {act_frames}"
+                )
+
+        return True
 
     @staticmethod
     def hevc_nvenc_arguments(quality: int = 10, device_index: int = 0) -> List[str]:
@@ -481,3 +574,4 @@ class MediaTools:
                     raise
 
         return dest
+

@@ -59,10 +59,15 @@ def compute_feather_mask(
     overlap: int,
     device: Optional[str] = "cpu",
     dtype: torch.dtype = torch.float32,
+    is_top: bool = False,
+    is_bottom: bool = False,
+    is_left: bool = False,
+    is_right: bool = False,
 ) -> torch.Tensor:
     """
     Constructs a 2D smooth cosine feathering mask of shape (1, tile_h, tile_w, 1)
     to eliminate boundary seams during tile reconstruction.
+    Outer boundary edges (where is_* is True) are not feathered to prevent edge darkening.
     """
     if overlap <= 0:
         return torch.ones((1, tile_h, tile_w, 1), device=device, dtype=dtype)
@@ -74,12 +79,16 @@ def compute_feather_mask(
     ramp = (1.0 - torch.cos(torch.linspace(0, math.pi, actual_overlap, device=device, dtype=dtype))) / 2.0
 
     mask_h = torch.ones(tile_h, device=device, dtype=dtype)
-    mask_h[:actual_overlap] = ramp
-    mask_h[-actual_overlap:] = ramp.flip(0)
+    if not is_top:
+        mask_h[:actual_overlap] = ramp
+    if not is_bottom:
+        mask_h[-actual_overlap:] = ramp.flip(0)
 
     mask_w = torch.ones(tile_w, device=device, dtype=dtype)
-    mask_w[:actual_overlap] = ramp
-    mask_w[-actual_overlap:] = ramp.flip(0)
+    if not is_left:
+        mask_w[:actual_overlap] = ramp
+    if not is_right:
+        mask_w[-actual_overlap:] = ramp.flip(0)
 
     mask_2d = torch.outer(mask_h, mask_w).unsqueeze(0).unsqueeze(-1)  # (1, H, W, 1)
     return mask_2d
@@ -127,18 +136,22 @@ class SpatialExecutor:
         self,
         frames: torch.Tensor,
         scale: int,
-        process_fn: Callable[[torch.Tensor], torch.Tensor],
+        process_fn: Callable[..., torch.Tensor],
         progress_cb: Optional[Callable[[int, int], None]] = None,
+        target_dims: Optional[Tuple[int, int]] = None,
     ) -> torch.Tensor:
         """
         Executes spatial processing over frames: (N, H, W, C).
+        If target_dims is specified, output matches (target_w, target_h).
         """
         N, H, W, C = frames.shape
-        out_H, out_W = H * scale, W * scale
+        if target_dims is not None:
+            out_W, out_H = target_dims
+        else:
+            out_H, out_W = H * scale, W * scale
 
         if not self.should_tile(H, W):
-            return process_fn(frames)
-
+            return process_fn(frames, target_dims)
         grid = compute_grid(H, W, self.max_tile_edge, self.blend_overlap)
         total_tiles = len(grid)
 
@@ -146,21 +159,41 @@ class SpatialExecutor:
         output_canvas = torch.zeros((N, out_H, out_W, C), dtype=torch.float32, device="cpu")
         weight_canvas = torch.zeros((N, out_H, out_W, 1), dtype=torch.float32, device="cpu")
 
-        scaled_overlap = self.blend_overlap * scale
+        sx = out_W / W
+        sy = out_H / H
+        scaled_overlap = max(8, int(round(self.blend_overlap * min(sx, sy))))
 
         for idx, (x1, y1, x2, y2) in enumerate(grid):
             if progress_cb:
                 progress_cb(idx + 1, total_tiles)
 
             tile_in = frames[:, y1:y2, x1:x2, :]
-            tile_out = process_fn(tile_in).to("cpu", dtype=torch.float32)
+
+            out_x1 = int(round(x1 * sx))
+            out_y1 = int(round(y1 * sy))
+            out_x2 = out_W if x2 == W else int(round(x2 * sx))
+            out_y2 = out_H if y2 == H else int(round(y2 * sy))
+
+            tile_target_w = out_x2 - out_x1
+            tile_target_h = out_y2 - out_y1
+            tile_target_dims = (tile_target_w, tile_target_h)
+
+            tile_out = process_fn(tile_in, tile_target_dims).to("cpu", dtype=torch.float32)
 
             tN, tH, tW, tC = tile_out.shape
-            out_x1, out_y1 = x1 * scale, y1 * scale
-            out_x2, out_y2 = out_x1 + tW, out_y1 + tH
-
+            expected_w = out_x2 - out_x1
+            expected_h = out_y2 - out_y1
+            if tH != expected_h or tW != expected_w:
+                raise ValueError(
+                    f"Tile output shape mismatch: got ({tW}x{tH}), expected ({expected_w}x{expected_h}) "
+                    f"for tile at input coordinates x=[{x1}:{x2}], y=[{y1}:{y2}]."
+                )
             # Compute feather mask for blending
-            mask = compute_feather_mask(tH, tW, scaled_overlap, device="cpu", dtype=torch.float32)
+            mask = compute_feather_mask(
+                tH, tW, scaled_overlap,
+                device="cpu", dtype=torch.float32,
+                is_top=(y1 == 0), is_bottom=(y2 == H), is_left=(x1 == 0), is_right=(x2 == W),
+            )
 
             output_canvas[:, out_y1:out_y2, out_x1:out_x2, :] += tile_out * mask
             weight_canvas[:, out_y1:out_y2, out_x1:out_x2, :] += mask

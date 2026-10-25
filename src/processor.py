@@ -662,7 +662,8 @@ def flashvsr(
         blend_overlap=tile_overlap,
     )
 
-    def _process_spatial_slice(slice_frames: torch.Tensor) -> torch.Tensor:
+    def _process_spatial_slice(slice_frames: torch.Tensor, slice_target_dims: Optional[Tuple[int, int]] = None) -> torch.Tensor:
+        eff_target = slice_target_dims if slice_target_dims is not None else target_dims
         # Executes either directly or chunked through process_chunk
         effective_chunk = chunk_size if (0 < chunk_size < slice_frames.shape[0]) else slice_frames.shape[0]
         if effective_chunk >= slice_frames.shape[0]:
@@ -685,9 +686,8 @@ def flashvsr(
                 budget_controller=budget_ctrl,
                 stage_memory=stage_memory,
                 validate_outputs=validate_outputs,
-                target_dims=target_dims,
+                target_dims=eff_target,
             )
-
         # Chunked temporal processing
         c_outputs = []
         n_c = math.ceil(slice_frames.shape[0] / effective_chunk)
@@ -714,7 +714,7 @@ def flashvsr(
                 budget_controller=budget_ctrl,
                 stage_memory=stage_memory,
                 validate_outputs=validate_outputs,
-                target_dims=target_dims,
+                target_dims=eff_target,
             )
             c_outputs.append(c_out)
             del c_out
@@ -726,6 +726,7 @@ def flashvsr(
         frames=frames,
         scale=scale,
         process_fn=_process_spatial_slice,
+        target_dims=target_dims,
     )
 
     # Feature 6: Final tensor validation
