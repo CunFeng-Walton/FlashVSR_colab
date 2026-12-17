@@ -289,6 +289,44 @@ python cli_main.py --input video.mp4 --output upscaled.mp4 \
     --models_dir /path/to/your/models
 ```
 
+### FlashVSR+：Turbo、Base 與 V1 對照
+
+FlashVSR+ 是獨立的 CUDA 引擎。`--plus-preset turbo` 使用 Turbo 專用權重與 hybrid attention；`base` 使用 Base 權重；`v1` 在同一引擎載入 FlashVSR-v1.1 權重供比較。不指定 `--plus-preset` 時，CLI 照常使用原有引擎。`--mode`、`--vae_model`、`--memory_policy` 和 tiling 等舊引擎參數不可混用。
+
+先安裝本專案的 `requirements.txt`，再安裝選用的 Plus 套件。這一步不會主動替換現有的 CUDA PyTorch。上游列出的 PyTorch 版本為 `>=2.5,<2.8`；其他版本應先跑短片確認。現有 Colab notebook 的一般安裝步驟會移除 OpenCV，請在它**之後**執行 Plus 安裝。
+
+```bash
+python -m pip install -r requirements-plus.txt
+python cli_main.py --input input.mp4 --output turbo-preview.mp4 \
+  --plus-preset turbo --resolution 256 --end_frame 17 --frame_chunk_size 17 \
+  --precision auto --attention_mode sdpa --keep_audio
+```
+
+把 `turbo` 換成 `v1` 或 `base`，並給不同輸出檔名，即可用相同片段與 seed 比較。預設從 Hugging Face 的 [Plus](https://huggingface.co/ruchangyao/FlashVSR_plus) 或 [V1.1](https://huggingface.co/JunhaoZhuang/FlashVSR-v1.1) 固定版本取得所選權重。`--models_dir DIR` 將檔案放在 `DIR/FlashVSR_plus/`：每個 preset 有自己的子目錄，根目錄共用 `TCDecoder.ckpt`。離線使用時先備妥檔案；只使用可信任的權重。
+
+**T4 的 Plus/SDPA 路徑無法直接輸出 1080×1922。** 模型先將工作尺寸補至 1152×2048，完成後才裁回。每個內部推論步驟固定處理 4 個 latent 幀，首步有 36,864 個 token；12 個注意力頭需要約 163 億個遮罩元素，超過此版本上游設定的 20 億上限。即使只處理一幀或縮小 `--frame_chunk_size`，也不能避開此限制。T4 請降低 `--resolution`；若必須以 Plus 輸出原目標尺寸，請改用已安裝相容稀疏注意力後端的 GPU，並確認 CLI 顯示實際後端不是 `sdpa`。
+
+確認目標尺寸可運行後，若需要跨程序續跑，可換新輸出檔名，移除 `--end_frame` 並加入 `--resume --frame_chunk_size 33` 處理全片。每段獨立推論；跨程序續跑使用 MP4 chunks，不保存模型 KV cache。Resume 會比對 preset、實際精度、注意力後端及權重 SHA-256，不可沿用另一引擎或另一組權重的輸出路徑。
+
+#### L4 連續串流全片 1080p
+
+Colab notebook 的「FlashVSR+ L4 全片 1080p」cell 在步驟 1、2 後執行，並可選擇 Drive 輸入與輸出路徑。它只接受 NVIDIA L4，安裝 Plus 依賴和與 `requirements-plus.txt` 同一上游版本的官方 Triton operator，再以 Turbo、BF16 和 `triton_block_sparse` 處理全片。舊的 T4 短片比較 cell 仍可使用。
+
+也可在已有 CUDA PyTorch、`requirements.txt` 及 FFmpeg 的 L4 環境執行：
+
+```bash
+python -m pip install -r requirements-plus.txt
+python -m pip install --no-deps 'flashvsr-attn @ git+https://github.com/OpenImagingLab/FlashVSR_Plus.git@b515ffc6dba57fdc9ad84c66cadd87d05f27590a#subdirectory=operators/flashvsr_attn'
+python cli_main.py --input input.mp4 --output output_1080p.mp4 \
+  --models_dir /path/to/models --plus-preset turbo \
+  --precision bf16 --attention_mode triton_block_sparse \
+  --plus-decode-every 16 --resolution 1080 --keep_audio
+```
+
+`--resolution 1080` 指輸出短邊，不是固定 1920×1080。`--plus-decode-every` 必須是正的 4 的倍數，控制串流中解碼與寫出影格的頻率；顯存不足時可試 8，但 L4 仍可能 OOM，無法保證任何影片都能完成。此模式維持單次執行的模型時序狀態，不能與 `--resume` 或 `--frame_chunk_size` 混用。中斷或 Colab 回收 VM 後必須從頭執行，不會產生可續跑的影片 checkpoint。請預留 Drive 空間及足夠的 runtime，並先用短片測試相依套件與輸入格式。
+
+模型權重快取與 Resume 影片 checkpoint 不同。首次執行需要下載選定 preset 的權重；離線環境須事先將完整權重放在 `--models_dir` 指定的目錄。權重快取不會保存影片推論進度。T4 或其他舊 GPU 不應使用這個 L4 BF16 預設，尤其不能把 SDPA 當作 1080p 的稀疏後端替代品，前述 dense mask 上限仍然適用。
+
 ### Resume 與 Colab T4 長影片
 
 長影片請從第一次執行就加上 `--resume`。只設定 `--frame_chunk_size` 不會保存可跨程序續跑的檢查點。`--resume` 未指定 chunk 大小時會使用 33 幀，避免一次載入整部影片。

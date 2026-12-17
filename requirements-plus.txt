@@ -1,0 +1,5 @@
+# Install in addition to requirements.txt. Keep the host's CUDA PyTorch build.
+flashvsr-plus @ git+https://github.com/OpenImagingLab/FlashVSR_Plus.git@b515ffc6dba57fdc9ad84c66cadd87d05f27590a
+imageio>=2.37
+imageio-ffmpeg>=0.6
+opencv-python-headless>=4.10

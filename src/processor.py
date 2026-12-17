@@ -40,14 +40,7 @@ from .te_speed import (
     validate_tensor,
     TensorValidationError,
 )
-import hashlib
-
-def sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(4 * 1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
+from .media import resolve_target_resolution, sha256_file
 
 # Known SHA-256 digests. Only entries present here are verified.
 # Leave blank string to skip verification for a file.
@@ -338,25 +331,6 @@ def largest_8n1_leq(n: int) -> int:
 def next_8n5(x: int) -> int:
     return ((x - 5 + 7) // 8) * 8 + 5
 
-
-def resolve_target_resolution(w0: int, h0: int, resolution: Optional[int] = None, scale: Optional[int] = None) -> Tuple[int, int, int]:
-    """
-    Resolves (target_w, target_h, effective_scale) from input dimensions.
-    When resolution is specified, sets the shortest edge to resolution (e.g. 720, 1080).
-    Automatically picks 2x or 4x model based on scale ratio.
-    """
-    if resolution is not None and resolution > 0:
-        short_edge = min(w0, h0)
-        scale_ratio = resolution / max(short_edge, 1)
-        effective_scale = 2 if scale_ratio <= 2.8 else 4
-        target_w = round(w0 * scale_ratio)
-        target_h = round(h0 * scale_ratio)
-        target_w = target_w - (target_w % 2)
-        target_h = target_h - (target_h % 2)
-        return target_w, target_h, effective_scale
-    else:
-        effective_scale = scale if scale in (2, 4) else 2
-        return w0 * effective_scale, h0 * effective_scale, effective_scale
 
 
 def compute_scaled_and_target_dims(w0: int, h0: int, scale: int = 4, multiple: int = 128, target_dims: Optional[Tuple[int, int]] = None) -> Tuple[int, int, int, int, int, int]:

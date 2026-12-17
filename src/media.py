@@ -5,6 +5,7 @@ Provides FFmpeg/FFprobe wrappers, hardware NVENC probing, atomic file output,
 and streaming video encoding with fallback support.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -21,6 +22,23 @@ try:
 except ImportError:
     np = None
 logger = logging.getLogger("flashvsr")
+
+
+def sha256_file(path: Union[str, Path]) -> str:
+    with open(path, "rb") as stream:
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def resolve_target_resolution(w0: int, h0: int, resolution: Optional[int] = None, scale: Optional[int] = None) -> Tuple[int, int, int]:
+    if resolution is not None and resolution > 0:
+        ratio = resolution / max(min(w0, h0), 1)
+        width, height = round(w0 * ratio), round(h0 * ratio)
+        return width - width % 2, height - height % 2, 2 if ratio <= 2.8 else 4
+    effective_scale = scale if scale in (2, 4) else 2
+    return w0 * effective_scale, h0 * effective_scale, effective_scale
 
 
 class MediaError(RuntimeError):

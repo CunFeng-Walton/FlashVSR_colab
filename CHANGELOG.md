@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add an optional FlashVSR+ CLI and Colab path for Turbo, Base and V1 weights, preserving the selected output dimensions, audio options and resumable chunks.
+- Add a FlashVSR+ continuous streaming CLI mode and an L4 notebook preset for full-video 1080p output using the pinned official Triton sparse attention operator.
 ### Fixed
 
 - Prevent long-running FFmpeg writers from blocking on an unread stderr pipe. Encoder failures now propagate instead of being treated as successful writes.
@@ -22,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 
 - Document persistent Drive checkpoints, exact rerun requirements, old-manifest rejection, interruption limits and audio behavior.
+- Explain continuous streaming limitations, the separate resumable video checkpoints, offline model weights and the older-GPU SDPA mask limit.
 - Update T4 notebook cells to enable Resume, use native precision and spatial tiles, and raise on subprocess failure.
 
 ## [1.3.1] - 2026-10-13

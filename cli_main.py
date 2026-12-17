@@ -80,6 +80,15 @@ For more information, visit: https://github.com/naxci1/ComfyUI-FlashVSR_Stable
     # FlashVSRNodeInitPipe parameters (Pipeline Initialization)
     # ==========================================================================
     parser.add_argument(
+        '--plus-preset', choices=['base', 'turbo', 'v1'], default=None,
+        help='Use the optional FlashVSR+ engine and its preset instead of the legacy engine.'
+    )
+    parser.add_argument(
+        '--plus-decode-every', type=int, metavar='LATENTS',
+        help='Continuous Plus stream; decode every N latents (positive multiple of 4). '
+             'Incompatible with --resume and --frame_chunk_size.'
+    )
+    parser.add_argument(
         '--model',
         type=str,
         choices=['FlashVSR', 'FlashVSR-v1.1'],
@@ -127,9 +136,9 @@ For more information, visit: https://github.com/naxci1/ComfyUI-FlashVSR_Stable
     parser.add_argument(
         '--attention_mode',
         type=str,
-        choices=['auto', 'sdpa', 'sparse_sage_attention', 'block_sparse_attention', 'flash_attention_2'],
+        choices=['auto', 'sdpa', 'sparse_sage_attention', 'block_sparse_attention', 'flash_attention_2', 'triton_block_sparse'],
         default='auto',
-        help='Attention mechanism backend. "auto" selects optimal for GPU (sdpa for T4/Colab, sparse_sage for RTX 30/40/50). (default: auto)'
+        help='Attention backend. T4 auto uses SDPA. FlashVSR+ also supports block_sparse_attention and triton_block_sparse with their optional operators.'
     )
 
     # ==========================================================================
@@ -357,7 +366,34 @@ For more information, visit: https://github.com/naxci1/ComfyUI-FlashVSR_Stable
         help='Append JSONL structured logs to this file.'
     )
 
-    return parser.parse_args()
+    legacy_only = (
+        'model', 'mode', 'vae_model', 'force_offload', 'no_force_offload',
+        'tiled_vae', 'tiled_dit', 'tile_size', 'tile_overlap', 'unload_dit',
+        'sparse_ratio', 'kv_ratio', 'local_range', 'enable_debug',
+        'keep_models_on_cpu', 'no_keep_models_on_cpu', 'resize_factor',
+        'quality_profile', 'motion_intensity', 'spatial_strategy',
+        'memory_policy', 'no_validate_outputs',
+    )
+    # Distinguish an explicit legacy flag from its argparse default.
+    unset = object()
+    args = parser.parse_args(namespace=argparse.Namespace(**dict.fromkeys(legacy_only, unset)))
+    for name in legacy_only:
+        if getattr(args, name) is unset:
+            setattr(args, name, parser.get_default(name))
+        elif args.plus_preset:
+            parser.error(f'--{name} belongs to the legacy engine; omit it with --plus-preset')
+    if args.plus_decode_every is not None:
+        if not args.plus_preset:
+            parser.error('--plus-decode-every requires --plus-preset')
+        if args.plus_decode_every <= 0 or args.plus_decode_every % 4:
+            parser.error('--plus-decode-every must be a positive multiple of 4 latent frames')
+        if args.resume or args.frame_chunk_size:
+            parser.error('Continuous Plus streaming cannot use --resume or independent --frame_chunk_size chunks')
+    if args.plus_preset and args.attention_mode not in ('auto', 'sdpa', 'block_sparse_attention', 'triton_block_sparse'):
+        parser.error('FlashVSR+ requires an attention backend that supports its block masks')
+    if not args.plus_preset and args.attention_mode == 'triton_block_sparse':
+        parser.error('triton_block_sparse requires --plus-preset')
+    return args
 
 
 # =============================================================================
@@ -666,16 +702,21 @@ def format_time(seconds):
     return f"{h}:{m:02d}:{s:02d}"
 
 
-def _resume_checkpoint_state(args, reader, destination, output_fps, dimensions):
-    from src.media import MediaError, MediaTools
-    from src.processor import sha256_file
+def _resume_checkpoint_state(args, reader, destination, output_fps, dimensions, plus_weights=None):
+    from src.media import MediaError, MediaTools, sha256_file
     from src.resumable import get_resume_dir, load_resume_manifest, save_resume_manifest
 
     chunks_dir = get_resume_dir(destination)
     media = MediaTools()
     excluded = {"input", "output", "audio", "resume", "keep_temp", "log_level",
-                "log_file", "enable_debug", "models_dir", "device"}
+                "log_file", "enable_debug", "models_dir", "device", "plus_decode_every"}
+    if plus_weights is None:
+        excluded.add("plus_preset")  # Keep legacy v2 manifest settings unchanged.
     settings = {key: value for key, value in vars(args).items() if key not in excluded}
+    if plus_weights is not None:
+        settings["plus_weights_sha256"] = {
+            name: sha256_file(path) for name, path in vars(plus_weights).items()
+        }
     settings.update(input_sha256=sha256_file(args.input), input_fps=reader.fps,
                     end_frame=reader.end_frame, output_fps=output_fps,
                     dimensions=list(dimensions))
@@ -748,8 +789,11 @@ def main():
     print("=" * 60)
     print(f"Input: {args.input}")
     print(f"Output: {args.output}")
-    print(f"Model: {args.model}, Mode: {args.mode}")
-    print(f"VAE: {args.vae_model}, Scale: {args.scale}x")
+    if args.plus_preset:
+        print(f"Engine: FlashVSR+, preset: {args.plus_preset}, decoder: TCDecoder")
+    else:
+        print(f"Model: {args.model}, Mode: {args.mode}")
+        print(f"VAE: {args.vae_model}, Scale: {args.scale}x")
     print("=" * 60)
 
     # ==========================================================================
@@ -758,9 +802,8 @@ def main():
     
     # Now import FlashVSR modules directly
     import torch
-    from src.processor import init_pipeline, flashvsr
-    from src.models import wan_video_dit
     from src.te_speed import resolve_filename_prefix
+    from src.media import MediaTools, MediaError, resolve_target_resolution, sha256_file
 
     # Set device
     device = args.device
@@ -773,6 +816,28 @@ def main():
             device = "cpu"
     
     print(f"Device: {device}")
+    if args.plus_preset and (not device.startswith("cuda") or not torch.cuda.is_available()):
+        raise ValueError("FlashVSR+ requires an NVIDIA CUDA GPU.")
+    native_bf16 = device.startswith("cuda") and torch.cuda.get_device_capability(device) >= (8, 0)
+    if args.precision == "bf16" and device.startswith("cuda") and not native_bf16:
+        raise ValueError("This GPU lacks native bf16 support. Use --precision auto or fp16.")
+    dtype = torch.bfloat16 if args.precision == "bf16" or (args.precision == "auto" and native_bf16) else torch.float16
+    if device.startswith("cuda"):
+        torch.cuda.set_device(device)
+
+    plus_weights = None
+    if args.plus_preset:
+        from src.plus_engine import plus_config, build_plus_engine, run_plus_chunk
+        from src.plus_weights import resolve_plus_weights
+        config = plus_config(args.plus_preset, device, dtype, args.attention_mode, args.seed, color_fix)
+        if args.plus_decode_every is not None:
+            config.decoder.decode_every = args.plus_decode_every
+            print(f"Continuous inference: one stream, decode every {args.plus_decode_every} latent frames")
+        args.precision, args.attention_mode = config.dtype, config.attn_kernel
+        print(f"FlashVSR+ precision: {config.dtype}, attention: {config.attn_kernel}")
+    else:
+        from src.processor import init_pipeline, flashvsr
+        from src.models import wan_video_dit
     
 
     
@@ -784,7 +849,7 @@ def main():
         args.input, 
         start_frame=args.start_frame, 
         end_frame=args.end_frame,
-        chunk_size=args.frame_chunk_size
+        chunk_size=4 if args.plus_decode_every else args.frame_chunk_size
     )
     input_fps, file_total_frames = reader.get_info()
     total_frames_to_process = reader.end_frame - reader.start_frame
@@ -792,8 +857,6 @@ def main():
         reader.release()
         raise ValueError("The selected frame range is empty.")
 
-    from src.media import MediaTools, MediaError
-    from src.processor import sha256_file
     media = MediaTools()
     if args.audio:
         if not any(s.get("codec_type") == "audio" for s in media.probe(args.audio).get("streams", [])):
@@ -811,11 +874,10 @@ def main():
 
     # Resolution resolution: compute target dimensions and effective model scale
     if args.resolution is not None and args.resolution > 0:
-        from src.processor import resolve_target_resolution
         target_w, target_h, eff_scale = resolve_target_resolution(reader.width, reader.height, resolution=args.resolution, scale=args.scale)
         args.scale = eff_scale
         resolved_out = resolve_filename_prefix(args.output, width=target_w, height=target_h)
-        print(f"Target resolution: {args.resolution}px (short edge) -> {target_w}x{target_h} (using {eff_scale}x model)")
+        print(f"Target resolution: {args.resolution}px (short edge) -> {target_w}x{target_h}")
     else:
         w_est = reader.width * args.scale
         h_est = reader.height * args.scale
@@ -823,6 +885,10 @@ def main():
         target_w, target_h = w_est - w_est % 2, h_est - h_est % 2
     if os.path.exists(resolved_out):
         raise FileExistsError(f"Output already exists: {resolved_out}")
+
+    if args.plus_preset:
+        models_dir = os.environ.get("FLASHVSR_MODELS_DIR") or os.path.join(os.path.dirname(__file__), "models")
+        plus_weights = resolve_plus_weights(args.plus_preset, models_dir)
 
     # Resumable setup
     resumable_mode = bool(args.resume)
@@ -833,7 +899,7 @@ def main():
             save_resume_manifest, assemble_chunks, cleanup_chunks
         )
         chunks_dir, manifest = _resume_checkpoint_state(
-            args, reader, resolved_out, output_fps, (target_w, target_h)
+            args, reader, resolved_out, output_fps, (target_w, target_h), plus_weights
         )
 
     if args.end_frame > 0 or args.start_frame > 0:
@@ -849,7 +915,7 @@ def main():
     print("\nInitializing FlashVSR pipeline...")
     
     # Set attention mode with sm < 8.0 (T4 / Colab) fallback
-    if device.startswith("cuda") and torch.cuda.is_available():
+    if not args.plus_preset and device.startswith("cuda") and torch.cuda.is_available():
         try:
             cap = torch.cuda.get_device_capability(device)
             if cap < (8, 0) and args.attention_mode in ["sparse_sage_attention", "flash_attention_2", "block_sparse_attention"]:
@@ -857,36 +923,18 @@ def main():
                 args.attention_mode = "sdpa"
         except Exception:
             pass
-    wan_video_dit.ATTENTION_MODE = args.attention_mode
+    if not args.plus_preset:
+        wan_video_dit.ATTENTION_MODE = args.attention_mode
     
-    # Determine dtype
-    if args.precision == "auto":
-        if device.startswith("cuda") and torch.cuda.get_device_capability(device) >= (8, 0):
-            dtype = torch.bfloat16
-            print("Auto-detected bf16 support.")
-        else:
-            dtype = torch.float16
-            print("Defaulting to fp16.")
-    elif args.precision == "bf16":
-        if device.startswith("cuda") and torch.cuda.get_device_capability(device) < (8, 0):
-            raise ValueError("This GPU lacks native bf16 support. Use --precision auto or fp16.")
-        dtype = torch.bfloat16
-    else:
-        dtype = torch.float16
-    
-    # Set CUDA device if using CUDA
-    if device.startswith("cuda"):
-        torch.cuda.set_device(device)
     
     pipe = None
     if reader.current_frame < reader.end_frame:
-        pipe = init_pipeline(
-            model=args.model,
-            mode=args.mode,
-            device=device,
-            dtype=dtype,
-            vae_model=args.vae_model
-        )
+        if args.plus_preset:
+            pipe = build_plus_engine(config, plus_weights)
+        else:
+            pipe = init_pipeline(
+                model=args.model, mode=args.mode, device=device, dtype=dtype, vae_model=args.vae_model
+            )
     
     # ==========================================================================
     # Process video with FlashVSR (Chunk by Chunk)
@@ -905,9 +953,32 @@ def main():
         import time
         start_time_glob = time.time()
         
+        def write_segment(output_frames):
+            nonlocal writer, temp_path, total_processed
+            if tuple(output_frames.shape[1:3]) != (target_h, target_w):
+                raise MediaError(f"Unexpected output dimensions: {tuple(output_frames.shape[1:3])}")
+            if writer is None:
+                suffix = os.path.splitext(resolved_out)[1] or ".mp4"
+                temp_path = resolved_out + ".tmp" + suffix
+                writer = VideoWriter(
+                    output_path=temp_path, fps=output_fps, width=target_w, height=target_h,
+                    quality=args.quality, audio_path=audio_source,
+                    audio_start_seconds=audio_start_seconds, audio_duration_seconds=audio_duration_seconds,
+                )
+                print(f"Saving {target_w}x{target_h} video to: {resolved_out}", flush=True)
+            writer.write(output_frames)
+            total_processed += output_frames.shape[0]
+            if args.plus_decode_every:
+                print(f"[STREAM] Encoded {total_processed}/{total_frames_to_process} frames", flush=True)
+
+        if args.plus_decode_every:
+            from src.plus_engine import run_plus_stream
+            run_plus_stream(pipe, reader, target_w, target_h, write_segment)
+
         first_chunk = len(manifest["chunks"]) if manifest is not None else 0
         completed_before_run = total_processed
-        for chunk_idx, frames in enumerate(reader, start=first_chunk):
+        independent_chunks = () if args.plus_decode_every else reader
+        for chunk_idx, frames in enumerate(independent_chunks, start=first_chunk):
 
             # Calculate progress metrics
             elapsed = time.time() - start_time_glob
@@ -932,32 +1003,21 @@ def main():
             # Process the chunk
             # Note: We pass chunk_size=0 to flashvsr because we are feeding it an explicit chunk
             # that we want processed fully right now.
-            output_frames = flashvsr(
-                pipe=pipe,
-                frames=frames,
-                scale=args.scale,
-                color_fix=color_fix,
-                tiled_vae=args.tiled_vae,
-                tiled_dit=args.tiled_dit,
-                tile_size=args.tile_size,
-                tile_overlap=args.tile_overlap,
-                unload_dit=args.unload_dit,
-                sparse_ratio=args.sparse_ratio,
-                kv_ratio=args.kv_ratio,
-                local_range=args.local_range,
-                seed=args.seed,
-                force_offload=keep_models_on_cpu,
-                enable_debug=args.enable_debug,
-                chunk_size=0,
-                resize_factor=args.resize_factor,
-                mode=args.mode,
-                quality_profile=args.quality_profile,
-                motion_intensity=args.motion_intensity,
-                spatial_strategy=args.spatial_strategy,
-                memory_policy=args.memory_policy,
-                validate_outputs=not args.no_validate_outputs,
-                resolution=args.resolution,
-            )
+            if args.plus_preset:
+                output_frames = run_plus_chunk(pipe, frames, target_w, target_h, input_fps)
+            else:
+                output_frames = flashvsr(
+                    pipe=pipe, frames=frames, scale=args.scale, color_fix=color_fix,
+                    tiled_vae=args.tiled_vae, tiled_dit=args.tiled_dit,
+                    tile_size=args.tile_size, tile_overlap=args.tile_overlap,
+                    unload_dit=args.unload_dit, sparse_ratio=args.sparse_ratio,
+                    kv_ratio=args.kv_ratio, local_range=args.local_range, seed=args.seed,
+                    force_offload=keep_models_on_cpu, enable_debug=args.enable_debug,
+                    chunk_size=0, resize_factor=args.resize_factor, mode=args.mode,
+                    quality_profile=args.quality_profile, motion_intensity=args.motion_intensity,
+                    spatial_strategy=args.spatial_strategy, memory_policy=args.memory_policy,
+                    validate_outputs=not args.no_validate_outputs, resolution=args.resolution,
+                )
 
             if output_frames.shape[0] != frames.shape[0]:
                 raise MediaError(f"Inference returned {output_frames.shape[0]} of {frames.shape[0]} frames.")
@@ -993,26 +1053,7 @@ def main():
                     torch.cuda.empty_cache()
                 continue
 
-            # Standard non-resumable mode: initialize Writer on first chunk
-            if writer is None:
-                h, w = output_frames.shape[1], output_frames.shape[2]
-                suffix = os.path.splitext(resolved_out)[1] or ".mp4"
-                temp_path = resolved_out + ".tmp" + suffix
-                print(f"Output dimensions: {w}x{h}")
-                print(f"Saving output video to: {resolved_out}")
-                writer = VideoWriter(
-                    output_path=temp_path,
-                    fps=output_fps,
-                    width=w,
-                    height=h,
-                    quality=args.quality,
-                    audio_path=audio_source,
-                    audio_start_seconds=audio_start_seconds,
-                    audio_duration_seconds=audio_duration_seconds,
-                )
-            # Write frames
-            writer.write(output_frames)
-            total_processed += frames.shape[0]
+            write_segment(output_frames)
             
             # Cleanup
             del frames, output_frames
